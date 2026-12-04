@@ -56,6 +56,23 @@ class HeartCodec(PreTrainedModel):
 
         self.sample_rate = config.sample_rate
 
+        # В util/heartlib/heartcodec/modeling_heartcodec.py добавьте этот метод в класс HeartCodec
+
+    @torch.inference_mode()
+    def encode(self, audio_data: torch.Tensor, device=None):
+        if device is None:
+            device = next(self.parameters()).device
+    
+        # Приводим к моно (1 канал) - важно для энкодера!
+        if audio_data.dim() == 2: audio_data = audio_data.unsqueeze(0)
+        if audio_data.shape[1] > 1: audio_data = audio_data.mean(dim=1, keepdim=True)
+    
+        audio_data = audio_data.to(device)
+        latent = self.scalar_model.encode(audio_data)
+        return None, latent
+
+
+
     @torch.inference_mode()
     def detokenize(
         self,
@@ -209,3 +226,26 @@ class HeartCodec(PreTrainedModel):
             output = output.to(torch.float32)
 
         return output
+
+    @torch.inference_mode()
+    def audio_to_tokens(self, audio_data: torch.Tensor, device=None):
+        if device is None:
+            device = next(self.parameters()).device
+            
+        # 1. Получаем латент через ScalarModel (как в вашем методе encode)
+        # Ожидаем аудио [1, 1, T]
+        audio_data = audio_data.to(device)
+        latent = self.scalar_model.encode(audio_data) # Форма [1, 128, T]
+        
+        # 2. Извлекаем токены через FlowMatching (квантизатор)
+        # В этой архитектуре индексы кодовой книги извлекаются из весов
+        # Мы используем метод, который сопоставляет признаки с кодовой книгой
+        if hasattr(self.flow_matching, "quantizer"):
+            # Если есть явный квантизатор
+            _, codes, _ = self.flow_matching.quantizer(latent)
+            return codes
+        else:
+            # Если квантизация встроена в логику flow_matching
+            # Нам нужно найти метод, который возвращает индексы (indices/codes)
+            # В HeartCodec это часто делается через поиск ближайших соседей
+            raise AttributeError("Метод квантования не найден. Проверьте реализацию FlowMatching.")

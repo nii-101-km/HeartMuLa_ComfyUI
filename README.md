@@ -1,12 +1,86 @@
-# Project Overview
+# HeartMuLa for ComfyUI
 
-This repository serves as the official implementation of HeartMuLA (Multi-Attention Latent Alignment) specifically tailored for the ComfyUI ecosystem. It is designed to facilitate historical image synthesis and texture generation by leveraging advanced latent space alignment techniques. By integrating this custom node, users can access the capabilities of the HeartMuLA AI model directly within their node-based workflows, enabling the creation of distinct artistic styles with high precision.
+This extension provides music generation and lyrics transcription in ComfyUI. The instructions below describe how to run this version of the project. Original project information and additional links follow in the section below.
 
-# HeartMuLa_ComfyUI
+## Changes in this version
 
-HeartMuLA_ComfyUI is a custom node designed to significantly expand the feature set of ComfyUI, the popular node-based diffusion interface. This custom integration focuses on implementing Multi-Attention Latent Alignment, enabling users to achieve precise control over image generation and style transfer. By adding HeartMuLA to your ComfyUI workflow, you gain access to advanced alignment techniques that manipulate the latent space with high accuracy, allowing for the creation of distinct artistic styles and complex visual structures that standard workflows struggle to replicate.
+This version extends the original HeartMuLa ComfyUI nodes with latent and embedding tools:
 
-At the core of this implementation is the sophisticated HeartMuLA AI model, which drives the alignment process to refine image outputs with exceptional fidelity. Rephrasing the essential setup instructions, users can easily deploy this AI model by cloning the repository directly into the custom_nodes folder within their ComfyUI directory. This seamless integration eliminates the need for complex manual configurations, allowing you to simply load the node and start utilizing the feature immediately. Whether you are looking to experiment with historical art styles or specific texture synthesis, this custom node bridges the gap between state-of-the-art research and practical, usable tools within the ComfyUI ecosystem.
+- **HeartMuLa Music Generator** accepts an optional embedding, a strength value and an optional latent as generation history. It returns the generated audio and latent, and adds the `3B-happy-new-year` model choice.
+- **HeartMuLa Latent Trim (Extension)** selects a time window from a latent. Its start and end values specify positions in seconds, rounded down to 0.64-second blocks.
+- **HeartMuLa Latent Save** and **HeartMuLa Latent Load** save and load latent `.pt` files in the ComfyUI output directory.
+- **HeartMuLa Embedding Extractor** extracts an embedding from an audio input and can save it under `models/HeartMuLa/personas/`.
+- **HeartMuLa Embedding Blender** mixes two embeddings using a weight.
+- **HeartMuLa Embedding Save** and **HeartMuLa Embedding Load** save and load embeddings in `models/HeartMuLa/personas/`.
+- **HeartMuLa Persona Soul Builder (Folder)** extracts and averages embeddings from audio files in a folder and returns the result as an embedding. Use Embedding Save if you want to save it.
+
+The generator's latent output can be connected to the trim or save nodes, or supplied to the optional latent input for a subsequent generation. The embedding output of the extractor, folder builder, blender or loader can be connected to the generator's optional embedding input. The standalone `extract_persona.py` script offers another way to create an embedding from a folder.
+
+## Installation
+
+1. Install and start ComfyUI at least once. Place this project folder inside `ComfyUI/custom_nodes/`, for example as `ComfyUI/custom_nodes/HeartMuLa_ComfyUI/`.
+2. Open a terminal in the extension folder and install dependencies into the same Python environment that ComfyUI uses:
+
+   ```bash
+   python -m pip install -r requirements.txt
+   python -m pip install librosa
+   ```
+
+   For ComfyUI portable on Windows, replace `python` with the path to its bundled Python, for example `..\..\..\python_embeded\python.exe` when running from the extension folder. PyTorch and torchaudio must match the ComfyUI environment.
+3. Download the model files as described below, then restart ComfyUI.
+
+## Models
+
+Place the files in `ComfyUI/models/HeartMuLa/`:
+
+```text
+HeartMuLa/
+├── gen_config.json
+├── tokenizer.json
+├── HeartMuLa-oss-3B-happy-new-year/
+├── HeartCodec-oss/
+└── HeartTranscriptor-oss/       # for transcription
+```
+
+Get `gen_config.json` and `tokenizer.json` from the HeartMuLaGen model repository. Each model folder must contain its downloaded configuration and weights. Download commands using `hf` are provided in the Download model files section below. For the RL variant, use the `HeartMuLa-RL-oss-3B-20260123` and `HeartCodec-oss-20260123` folders and select the corresponding values in the node. Downloading models requires access to Hugging Face and the `hf` command.
+
+## Running in ComfyUI
+
+Start ComfyUI as usual. Load `example_workflows/Generate Music.json` for music generation or `example_workflows/Lyrics Transcriber.json` for transcription through the interface. In the generator, select the model and codec versions that match the downloaded folders. For the default model, select `3B-happy-new-year` and `oss`. The provided generation workflow may have a different model version selected, so check these values after loading it. Use the Queue button to run the workflow.
+
+## Generator outputs and existing workflows
+
+The generator returns audio as its first output and a HeartMuLa latent as its second output. Older versions returned the WAV file path as the second output. Existing workflows that use that output as a string need to be updated. The bundled Generate Music workflow leaves the latent output unconnected.
+
+## Known issue under investigation
+
+When generating without an input latent, the code appears to add the first audio frame twice. This may cause a brief repetition or artifact at the start of the output. This observation is based on a code review and has not yet been verified by listening to generated audio.
+
+## Creating an embedding from a folder of audio
+
+The `extract_persona.py` script processes `.mp3`, `.wav`, and `.flac` files directly inside the specified folder and saves an averaged embedding as `persona_embedding.pt` in the current working directory. Provide the path to the folder containing the HeartCodec configuration and weights:
+
+```bash
+python extract_persona.py "/path/to/audio" "/path/to/ComfyUI/models/HeartMuLa/HeartCodec-oss-20260123"
+```
+
+Run the command from the extension folder using the Python environment used by ComfyUI. To load the resulting embedding with the HeartMuLa Embedding Load node, move the file to `ComfyUI/models/HeartMuLa/personas/`. The script uses the CPU when CUDA is unavailable.
+
+## Benchmarking
+
+`benchmark_heartmula.py` generates 20 seconds of audio and measures CUDA memory usage. It uses `HeartMuLa-oss-3B` and `HeartCodec-oss`, so those model files and an available CUDA GPU are required. Run it from the extension folder in the ComfyUI environment:
+
+```bash
+python benchmark_heartmula.py --mode no_quant
+# or with 4-bit quantization
+python benchmark_heartmula.py --mode fp4
+```
+
+The script saves WAV and CSV files in the current directory and reports generation errors in the terminal.
+
+---
+
+# Original project information
 
 **HeartMuLa** official GITHUB
 https://github.com/HeartMuLa/heartlib
@@ -139,6 +213,10 @@ hf download HeartMuLa/HeartMuLaGen --local-dir ./HeartMuLa
 
 
 2
+hf download HeartMuLa/HeartMuLa-oss-3B-happy-new-year --local-dir ./HeartMuLa/HeartMuLa-oss-3B-happy-new-year
+
+or
+
 hf download HeartMuLa/HeartMuLa-oss-3B --local-dir ./HeartMuLa/HeartMuLa-oss-3B
 
 or 

@@ -177,9 +177,9 @@
           ]
         },
         {
-          "label": "filepath",
-          "name": "filepath",
-          "type": "STRING",
+          "label": "latent",
+          "name": "latent",
+          "type": "HEARTMULA_LATENT",
           "links": null
         }
       ],

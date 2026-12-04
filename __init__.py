@@ -1,6 +1,7 @@
-import sys
+﻿import sys
 import types
 from importlib.machinery import ModuleSpec
+import math
 
 if "torchcodec" not in sys.modules:
     try:
@@ -28,6 +29,7 @@ import soundfile as sf
 import torch
 import torchaudio
 from transformers import BitsAndBytesConfig
+import librosa
 
 import folder_paths
 
@@ -53,6 +55,8 @@ def get_model_base_dir():
     return paths[0]
 
 MODEL_BASE_DIR = get_model_base_dir()
+EMBEDDING_PATH = os.path.join(folder_paths.models_dir, "HeartMuLa", "personas")
+os.makedirs(EMBEDDING_PATH, exist_ok=True)
 
 def _get_device():
     if torch.cuda.is_available():
@@ -105,7 +109,7 @@ class HeartMuLaModelManager:
                         bnb_4bit_compute_dtype=torch.bfloat16,
                         bnb_4bit_use_double_quant=True,
                     )
-
+            
             self._gen_pipes[key] = HeartMuLaGenPipeline.from_pretrained(
                 MODEL_BASE_DIR,
                 device=self._device,
@@ -138,7 +142,7 @@ class HeartMuLa_Generate:
             "required": {
                 "lyrics": ("STRING", {"multiline": True, "placeholder": "[Verse]\n..."}),
                 "tags": ("STRING", {"multiline": True, "placeholder": "piano,happy,wedding"}),
-                "version": (["3B", "7B", "RL-oss-3B-20260123"], {"default": "3B"}),
+                "version": (["3B", "7B", "RL-oss-3B-20260123", "3B-happy-new-year"], {"default": "3B-happy-new-year"}),
                 "codec_version": (["oss", "oss-20260123"], {"default": "oss"}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
                 "max_audio_length_seconds": ("INT", {"default": 240, "min": 10, "max": 600, "step": 1}),
@@ -148,32 +152,51 @@ class HeartMuLa_Generate:
                 "keep_model_loaded": ("BOOLEAN", {"default": True}),
                 "offload_mode": (["auto", "aggressive"], {"default": "auto"}),
                 "quantize_4bit": ("BOOLEAN", {"default": False}),
+                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.01}),
+            },
+            "optional": {
+                "embedding": ("HEART_EMBEDDING",),
+                "optional_latent": ("HEARTMULA_LATENT",), 
             }
         }
 
-    RETURN_TYPES = ("AUDIO", "STRING")
-    RETURN_NAMES = ("audio_output", "filepath")
+    RETURN_TYPES = ("AUDIO", "HEARTMULA_LATENT")
+    RETURN_NAMES = ("audio_output", "latent")
     FUNCTION = "generate"
     CATEGORY = "HeartMuLa"
 
-    def generate(self, lyrics, tags, version, codec_version, seed, max_audio_length_seconds, topk, temperature, cfg_scale, keep_model_loaded, offload_mode="auto", quantize_4bit=False):
+    def generate(self, lyrics, tags, version, codec_version, seed, max_audio_length_seconds, 
+                     topk, temperature, cfg_scale, keep_model_loaded, offload_mode="auto", 
+                     quantize_4bit=False, strength=1.0, embedding=None, optional_latent=None):
+        
         torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
         np.random.seed(seed & 0xFFFFFFFF)
-
         max_audio_length_ms = int(max_audio_length_seconds * 1000)
         manager = HeartMuLaModelManager()
         pipe = manager.get_gen_pipeline(version, codec_version=codec_version, quantize_4bit=quantize_4bit)
+        
+        active_embed = None
+        if embedding is not None:
+            active_embed = embedding.to(pipe.device)
 
         output_dir = folder_paths.get_output_directory()
-        os.makedirs(output_dir, exist_ok=True)
         filename = f"heartmula_gen_{uuid.uuid4().hex}.wav"
         out_path = os.path.join(output_dir, filename)
 
+        frames = None 
+
         try:
             with torch.inference_mode():
-                pipe({"lyrics": lyrics, "tags": tags}, max_audio_length_ms=max_audio_length_ms, save_path=out_path, topk=topk, temperature=temperature, cfg_scale=cfg_scale, keep_model_loaded=keep_model_loaded, offload_mode=offload_mode)
+                frames = pipe({"lyrics": lyrics, "tags": tags}, 
+                     max_audio_length_ms=max_audio_length_ms, 
+                     save_path=out_path, topk=topk, 
+                     temperature=temperature, cfg_scale=cfg_scale, 
+                     keep_model_loaded=keep_model_loaded, 
+                     offload_mode=offload_mode,
+                     embed=active_embed,
+                     strength=strength,
+                     initial_tokens=optional_latent)
         except Exception as e:
             print(f"Generation failed: {e}")
             raise e
@@ -193,7 +216,7 @@ class HeartMuLa_Generate:
             if waveform.ndim == 2: waveform = waveform.unsqueeze(0)
 
         audio_output = {"waveform": waveform, "sample_rate": sample_rate}
-        return (audio_output, out_path)
+        return (audio_output, frames)
 
 class HeartMuLa_Transcribe:
     @classmethod
@@ -253,14 +276,320 @@ class HeartMuLa_Transcribe:
         text = result if isinstance(result, str) else result.get("text", str(result))
         return (text,)
 
+class HeartMuLa_LatentTrim:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent": ("HEARTMULA_LATENT",),
+                "end_trim_seconds": ("FLOAT", {"default": 10.0, "min": 0.0, "step": 0.08}),
+            },
+            "optional": {
+                "start_trim_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "step": 0.1}),
+            }
+        }
+    RETURN_TYPES = ("HEARTMULA_LATENT",)
+    FUNCTION = "trim"
+    CATEGORY = "HeartMuLa/Latent"
+
+    def trim(self, latent, end_trim_seconds, start_trim_seconds=0.0):
+
+        FRAME_STEP = 0.08
+        BLOCK_SIZE = 8
+        QUANT_STEP = FRAME_STEP * BLOCK_SIZE
+
+        start_idx = math.floor(start_trim_seconds / QUANT_STEP) * BLOCK_SIZE
+        end_idx = math.floor(end_trim_seconds / QUANT_STEP) * BLOCK_SIZE
+        
+        if end_idx > latent.shape[1]:
+            end_idx = latent.shape[1]
+        if start_idx >= end_idx:
+            start_idx = max(0, end_idx - 1)
+
+        trimmed = latent[:, start_idx:end_idx]
+        
+        print(f"HeartMuLa Latent: Cut window from {start_trim_seconds}s to {end_trim_seconds}s")
+        return (trimmed,)
+
+    
+
+
+class HeartMuLa_LatentSave:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "latent": ("HEARTMULA_LATENT",),
+                "filename_prefix": ("STRING", {"default": "HeartMuLa_Latent"}),
+                "add_timestamp": ("BOOLEAN", {"default": True}),
+            }
+        }
+    
+    OUTPUT_NODE = True
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("filepath",)
+    FUNCTION = "save"
+    CATEGORY = "HeartMuLa/Latent"
+
+    def save(self, latent, filename_prefix, add_timestamp):
+        if latent is None:
+            raise ValueError("ERROR: Latent is None. Check generation!")
+
+        output_dir = folder_paths.get_output_directory()
+        
+        if add_timestamp:
+            import datetime
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"{filename_prefix}_{ts}.pt"
+        else:
+            counter = 1
+            filename = f"{filename_prefix}_{counter:05d}.pt"
+            while os.path.exists(os.path.join(output_dir, filename)):
+                counter += 1
+                filename = f"{filename_prefix}_{counter:05d}.pt"
+
+        full_path = os.path.join(output_dir, filename)
+
+        latent_tensor = latent
+        if isinstance(latent, dict):
+            latent_tensor = latent.get("samples", latent.get("latent", latent))
+
+        torch.save(latent_tensor.cpu(), full_path)
+        
+        print(f"### [HeartMuLa] Latent saved to: {full_path}")
+        return (full_path,)
+
+
+class HeartMuLa_LatentLoad:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "filename": ("STRING", {"default": "latent_song.pt"}),
+            }
+        }
+    RETURN_TYPES = ("HEARTMULA_LATENT",)
+    FUNCTION = "load"
+    CATEGORY = "HeartMuLa/Latent"
+
+    def load(self, filename):
+        path = os.path.join(folder_paths.get_output_directory(), filename)
+        latent = torch.load(path)
+        return (latent,)
+
+class HeartMuLaEmbeddingBlend:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "embedding_1": ("HEART_EMBEDDING",),
+                "embedding_2": ("HEART_EMBEDDING",),
+                "weight": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01}),
+            }
+        }
+
+    RETURN_TYPES = ("HEART_EMBEDDING",)
+    FUNCTION = "blend"
+    CATEGORY = "HeartMuLa/Embedding"
+
+    def blend(self, embedding_1, embedding_2, weight):
+        
+        blended_embedding = (1.0 - weight) * embedding_1 + weight * embedding_2
+        
+        return (blended_embedding,)
+
+class HeartMuLa_EmbeddingExtractor:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio": ("AUDIO",),
+                "version": (["3B", "7B", "RL-oss-3B-20260123", "3B-happy-new-year"], {"default": "3B-happy-new-year"}),
+                "save_as": ("STRING", {"default": ""}),
+            }
+        }
+
+    RETURN_TYPES = ("HEART_EMBEDDING",)
+    RETURN_NAMES = ("persona_embedding",)
+    FUNCTION = "extract"
+    CATEGORY = "HeartMuLa/Embedding"
+
+    def extract(self, audio, version, save_as):
+        manager = HeartMuLaModelManager()
+        pipe = manager.get_gen_pipeline(version)
+        
+        waveform = audio["waveform"]
+        if waveform.ndim == 3: # (Batch, Channels, Samples)
+            waveform = waveform.squeeze(0)
+            
+        with torch.no_grad():
+            persona_embed = pipe.extract_embed(waveform)
+            
+        if save_as:
+            path = os.path.join(EMBEDDING_PATH, f"{save_as}.pt")
+            torch.save(persona_embed.cpu(), path)
+            print(f"### [HeartMuLa] Persona saved to: {path}")
+            
+        return (persona_embed,)
+
+class HeartMuLa_EmbeddingSave:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "embedding": ("HEART_EMBEDDING",),
+                "filename": ("STRING", {"default": "blended_embedding"}),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("filepath",)
+    FUNCTION = "save"
+    CATEGORY = "HeartMuLa/Embedding"
+    OUTPUT_NODE = True
+
+    def save(self, embedding, filename):
+        if not os.path.exists(EMBEDDING_PATH):
+            os.makedirs(EMBEDDING_PATH, exist_ok=True)
+            
+        clean_name = "".join([c for c in filename if c.isalpha() or c.isdigit() or c in (' ', '_')]).strip()
+        path = os.path.join(EMBEDDING_PATH, f"{clean_name}.pt")
+        
+        torch.save(embedding.cpu(), path)
+        print(f"### [HeartMuLa] Saved embedding to: {path}")
+        
+        return (path,)
+
+class HeartMuLa_EmbeddingLoad:
+    @classmethod
+    def INPUT_TYPES(cls):
+        if not os.path.exists(EMBEDDING_PATH):
+            os.makedirs(EMBEDDING_PATH, exist_ok=True)
+            
+        file_list = [f for f in os.listdir(EMBEDDING_PATH) if f.endswith('.pt')]
+        if not file_list:
+            file_list = ["none_found"]
+
+        return {
+            "required": {
+                "embedding_file": (file_list,),
+            }
+        }
+
+    RETURN_TYPES = ("HEART_EMBEDDING",)
+    RETURN_NAMES = ("embedding",)
+    FUNCTION = "load"
+    CATEGORY = "HeartMuLa/Embedding"
+
+    def load(self, embedding_file):
+        if embedding_file == "none_found":
+            raise ValueError("No persona files found in models/HeartMuLa/personas/")
+            
+        path = os.path.join(EMBEDDING_PATH, embedding_file)
+        embedding = torch.load(path)
+        
+        print(f"### [HeartMuLa] Loaded persona: {embedding_file}")
+        return (embedding,)
+
+class HeartMuLa_PersonaFolderBuilder:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "folder_path": ("STRING", {"default": "path"}),
+                "codec_version": (["oss-20260123", "oss"], {"default": "oss-20260123"}),
+            }
+        }
+
+    RETURN_TYPES = ("HEART_EMBEDDING",)
+    RETURN_NAMES = ("embedding",)
+    FUNCTION = "build_soul"
+    CATEGORY = "HeartMuLa/Embedding"
+
+    def build_soul(self, folder_path, codec_version):
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        
+        model_path = os.path.join(folder_paths.models_dir, "HeartMuLa", f"HeartCodec-{codec_version}")
+        
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"Codec model not found at {model_path}")
+
+        print(f"### [HeartMuLa] Initializing Encoder from {model_path}...")
+        from .util.heartlib.heartcodec.modeling_heartcodec import HeartCodec
+        encoder = HeartCodec.from_pretrained(model_path)
+        encoder.to(device)
+        encoder.eval()
+
+        all_vectors = []
+        files = [f for f in os.listdir(folder_path) if f.endswith((".mp3", ".wav", ".flac"))]
+        
+        if not files:
+            raise ValueError(f"No audio files found in {folder_path}")
+
+        for file in files:
+            path = os.path.join(folder_path, file)
+            try:
+                y, sr = librosa.load(path, sr=24000, mono=True)
+                waveform = torch.from_numpy(y).unsqueeze(0).to(device)
+                
+                with torch.no_grad():
+                    output = encoder.encode(waveform)
+                    emb = output[1] if isinstance(output, tuple) else output
+
+                    if emb is not None:
+                        emb = emb.float()
+                        if emb.dim() > 1:
+                            emb = emb.mean(dim=-1).flatten()
+                        
+                        if emb.numel() > 128:
+                            emb = emb[:128]
+
+                        all_vectors.append(emb.cpu())
+                        print(f"### [OK] {file} processed.")
+            except Exception as e:
+                print(f"### [SKIP] {file}. Error: {e}")
+
+        if not all_vectors:
+            raise RuntimeError("Failed to extract any vectors from the folder.")
+
+        stack = torch.stack(all_vectors)
+        master_vector = torch.mean(stack, dim=0)
+        master_vector = torch.nn.functional.normalize(master_vector, p=2, dim=0)
+        
+        if not os.path.exists(EMBEDDING_PATH):
+            os.makedirs(EMBEDDING_PATH, exist_ok=True)
+        
+        print(f"### SUCCESS! 'Digital Soul' saved.")
+        return (master_vector,)
+
+
+
 NODE_CLASS_MAPPINGS = {
     "HeartMuLa_Generate": HeartMuLa_Generate,
     "HeartMuLa_Transcribe": HeartMuLa_Transcribe,
+    "HeartMuLa_LatentTrim": HeartMuLa_LatentTrim,
+    "HeartMuLa_LatentSave": HeartMuLa_LatentSave,
+    "HeartMuLa_LatentLoad": HeartMuLa_LatentLoad,
+    "HeartMuLaEmbeddingBlend": HeartMuLaEmbeddingBlend,
+    "HeartMuLa_EmbeddingExtractor": HeartMuLa_EmbeddingExtractor,
+    "HeartMuLa_EmbeddingSave": HeartMuLa_EmbeddingSave,
+    "HeartMuLa_EmbeddingLoad": HeartMuLa_EmbeddingLoad,
+    "HeartMuLa_PersonaFolderBuilder": HeartMuLa_PersonaFolderBuilder,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "HeartMuLa_Generate": "HeartMuLa Music Generator",
     "HeartMuLa_Transcribe": "HeartMuLa Lyrics Transcriber",
+    "HeartMuLa_LatentTrim": "HeartMuLa Latent Trim (Extension)",
+    "HeartMuLa_LatentSave": "HeartMuLa Latent Save",
+    "HeartMuLa_LatentLoad": "HeartMuLa Latent Load",
+    "HeartMuLaEmbeddingBlend": "🧬HeartMuLa Embedding Blender",
+    "HeartMuLa_EmbeddingExtractor": "HeartMuLa Embedding Extractor",
+    "HeartMuLa_EmbeddingSave": "HeartMuLa Embedding Save",
+    "HeartMuLa_EmbeddingLoad": "HeartMuLa Embedding Load",
+    "HeartMuLa_PersonaFolderBuilder": "✨ HeartMuLa Persona Soul Builder (Folder)",
 }
 
 __all__ = ['NODE_CLASS_MAPPINGS', 'NODE_DISPLAY_NAME_MAPPINGS']
+
+print(f"### [HeartMuLa] Successfully loaded {len(NODE_CLASS_MAPPINGS)} nodes.")

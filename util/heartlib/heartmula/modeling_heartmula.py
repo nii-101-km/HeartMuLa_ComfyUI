@@ -119,18 +119,29 @@ class HeartMuLa(PreTrainedModel):
     def setup_caches(self, max_batch_size: int):
         dtype = next(self.parameters()).dtype
         device = next(self.parameters()).device
+    
+        safe_max_seq_len = 8192 
+
         try:
             self.reset_caches()
         except RuntimeError:
             pass
+
         with device:
-            self.backbone.setup_caches(max_batch_size, dtype)
-            self.decoder.setup_caches(max_batch_size, dtype, decoder_max_seq_len=self.config.audio_num_codebooks)
-        
-        # å°† Mask è®¾ç½®ä¸ºéæŒä¹…æ€§ bufferï¼Œå‡å°æ˜¾å­˜å¸¸é©»å‹åŠ›
+            self.backbone.setup_caches(
+                batch_size=max_batch_size, 
+                dtype=dtype, 
+                decoder_max_seq_len=safe_max_seq_len
+            )
+            self.decoder.setup_caches(
+                batch_size=max_batch_size, 
+                dtype=dtype, 
+                decoder_max_seq_len=self.config.audio_num_codebooks
+            )
+    
         self.register_buffer(
             "backbone_causal_mask",
-            _create_causal_mask(self.backbone.max_seq_len, device),
+            _create_causal_mask(safe_max_seq_len, device),
             persistent=False
         )
         self.register_buffer(
@@ -140,6 +151,16 @@ class HeartMuLa(PreTrainedModel):
         )
 
     def generate_frame(self, tokens, tokens_mask, input_pos, temperature, topk, cfg_scale, continuous_segments=None, starts=None):
+        if self.backbone_causal_mask.device != tokens.device:
+            self.backbone_causal_mask = self.backbone_causal_mask.to(tokens.device)
+        if self.decoder_causal_mask.device != tokens.device:
+            self.decoder_causal_mask = self.decoder_causal_mask.to(tokens.device)
+
+        b, s, _ = tokens.size()
+        curr_backbone_mask = _index_causal_mask(self.backbone_causal_mask, input_pos)
+        uncond_mask = None
+
+
         b, s, _ = tokens.size()
         curr_backbone_mask = _index_causal_mask(self.backbone_causal_mask, input_pos)
         uncond_mask = None
@@ -160,6 +181,22 @@ class HeartMuLa(PreTrainedModel):
                 continuous_segments = torch.where(mask_expanded, uncond_embed, continuous_segments)
             batch_indices = torch.arange(h.shape[0], device=h.device)
             h[batch_indices, starts] = continuous_segments
+
+        import itertools
+        all_modules = itertools.chain(self.backbone.modules(), self.decoder.modules())
+
+        for module in all_modules:
+            if hasattr(module, "rope_init"):
+                try:
+                    module.rope_init()
+                except Exception:
+                    pass
+            
+            # Ïåğåíîñ êıøà íà GPU (óñòğàíÿåò îøèáêó 'indices on cpu')
+            if hasattr(module, "cache") and isinstance(module.cache, torch.Tensor):
+                if module.cache.device != tokens.device:
+                    module.cache = module.cache.to(tokens.device)
+
         h = self.backbone(h, input_pos=input_pos, mask=curr_backbone_mask)
         last_h = h[:, -1, :]
         c0_logits = self.codebook0_head(last_h)

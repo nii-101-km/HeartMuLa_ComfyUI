@@ -69,14 +69,21 @@ class HeartMuLaGenPipeline:
         self.model.eval()
         self._muq_dim = self.model.config.muq_dim
 
+
+    def extract_embed(self, audio_data: torch.Tensor):
+        self.load_heartcodec()
+        with torch.inference_mode():
+            codes, muq_features = self.audio_codec.encode(audio_data.to(self.device))
+            return muq_features.mean(dim=2).squeeze() 
+
     def load_heartcodec(self):
         if self.audio_codec is None:
-            self.audio_codec = HeartCodec.from_pretrained(self.heartcodec_path)
+            self.audio_codec = HeartCodec.from_pretrained(self.heartcodec_path, ignore_mismatched_sizes=True)
         if str(next(self.audio_codec.parameters()).device) != str(self.device):
             self.audio_codec.to(self.device)
         self.audio_codec.eval()
 
-    def preprocess(self, inputs: Dict[str, Any], cfg_scale: float):
+    def preprocess(self, inputs: Dict[str, Any], cfg_scale: float, embed: torch.Tensor = None, strength=1.0):
         self.load_heartmula()
         tags = inputs["tags"].lower()
         if not tags.startswith("<tag>"): tags = f"<tag>{tags}"
@@ -86,6 +93,30 @@ class HeartMuLaGenPipeline:
         if tags_ids[-1] != self.config.text_eos_id: tags_ids = tags_ids + [self.config.text_eos_id]
 
         muq_embed = torch.zeros([self._muq_dim], dtype=self.dtype, device=self.device)
+
+
+        if embed is not None:
+            muq_embed = embed.to(self.device, dtype=self.dtype) * strength
+        
+            current_dim = muq_embed.shape[-1]
+            target_dim = self._muq_dim
+        
+            if current_dim == 128 and target_dim == 512:
+                muq_embed = muq_embed.repeat(4)
+                print(f"### Persona duplicated 4x to match model dimension {target_dim}")
+            
+            elif current_dim < target_dim:
+                padding_size = target_dim - current_dim
+                padding = torch.zeros((*muq_embed.shape[:-1], padding_size), 
+                                     dtype=muq_embed.dtype, device=muq_embed.device)
+                muq_embed = torch.cat([muq_embed, padding], dim=-1)
+            
+            elif current_dim > target_dim:
+                muq_embed = muq_embed[..., :target_dim]
+
+        else:
+            muq_embed = torch.zeros([self._muq_dim], dtype=self.dtype, device=self.device)
+
         muq_idx = len(tags_ids)
 
         lyrics = inputs["lyrics"].lower()
@@ -122,7 +153,7 @@ class HeartMuLaGenPipeline:
         else:
             return torch.inference_mode()
 
-    def _forward(self, model_inputs: Dict[str, Any], max_audio_length_ms: int, temperature: float, topk: int, cfg_scale: float):
+    def _forward(self, model_inputs: Dict[str, Any], max_audio_length_ms: int, temperature: float, topk: int, cfg_scale: float, initial_tokens: Optional[torch.Tensor] = None):
         self.load_heartmula()
         self.model.setup_caches(2 if cfg_scale != 1.0 else 1)
 
@@ -133,27 +164,60 @@ class HeartMuLaGenPipeline:
                 input_pos=model_inputs["pos"], temperature=temperature, topk=topk,
                 cfg_scale=cfg_scale, continuous_segments=model_inputs["muq_embed"], starts=model_inputs["muq_idx"],
             )
-        frames.append(curr_token[0:1,])
+
+        audio_start_pos = model_inputs["pos"][..., -1:]
+
+        if initial_tokens is not None:
+            it = initial_tokens.to(self.device) # [8, T]
+            T = it.shape[1]
+    
+            for t in range(T):
+                frames.append(it[:, t].unsqueeze(0))
+    
+            print(f"HeartMuLa: Warming up with {T} frames of history...")
+            pbar_warm = comfy.utils.ProgressBar(T)
+    
+            for t in range(T):
+
+                t_in = torch.ones((curr_token.shape[0], self._parallel_number), device=self.device, dtype=torch.long) * self.config.empty_id
+                t_in[:, :-1] = it[:, t].unsqueeze(0).repeat(curr_token.shape[0], 1)
+                t_in = t_in.unsqueeze(1)
+                t_mask = torch.ones_like(t_in, dtype=torch.bool); t_mask[..., -1] = False
+        
+                with self._get_autocast_context():
+                    curr_token = self.model.generate_frame(
+                        tokens=t_in, tokens_mask=t_mask,
+                        input_pos=audio_start_pos + t + 1,
+                        temperature=temperature, topk=topk, cfg_scale=cfg_scale
+                    )
+                pbar_warm.update(1)
+        
+            start_frame_idx = T
+        else:
+            frames.append(curr_token[0:1, :])
+            start_frame_idx = 0
 
         max_frames = max_audio_length_ms // 80
-        pbar = comfy.utils.ProgressBar(max_frames)
-        for i in range(max_frames):
-            padded_token = (torch.ones((curr_token.shape[0], self._parallel_number), device=self.device, dtype=torch.long) * self.config.empty_id)
-            padded_token[:, :-1] = curr_token
-            padded_token = padded_token.unsqueeze(1)
-            padded_token_mask = torch.ones_like(padded_token, dtype=torch.bool); padded_token_mask[..., -1] = False
-
+        pbar = comfy.utils.ProgressBar(max_frames-start_frame_idx)
+        for i in range(start_frame_idx, max_frames):
+            frames.append(curr_token[0:1, :])
+    
+            t_in = torch.ones((curr_token.shape[0], self._parallel_number), device=self.device, dtype=torch.long) * self.config.empty_id
+            t_in[:, :-1] = curr_token
+            t_in = t_in.unsqueeze(1)
+            t_mask = torch.ones_like(t_in, dtype=torch.bool); t_mask[..., -1] = False
             with self._get_autocast_context():
                 curr_token = self.model.generate_frame(
-                    tokens=padded_token, tokens_mask=padded_token_mask,
-                    input_pos=model_inputs["pos"][..., -1:] + i + 1,
-                    temperature=temperature, topk=topk, cfg_scale=cfg_scale,
+                    tokens=t_in, tokens_mask=t_mask,
+                    input_pos=audio_start_pos + i + 1,
+                    temperature=temperature, topk=topk, cfg_scale=cfg_scale
                 )
             pbar.update(1)
             if torch.any(curr_token[0:1, :] >= self.config.audio_eos_id): break
-            frames.append(curr_token[0:1,])
 
         return torch.stack(frames).permute(1, 2, 0).squeeze(0).cpu()
+
+
 
     def _empty_cache(self):
         """Empty GPU cache for the appropriate device."""
@@ -211,16 +275,25 @@ class HeartMuLaGenPipeline:
                     self.model = None
             self._empty_cache()
 
-    def __call__(self, inputs: Dict[str, Any], **kwargs):
+    def __call__(self, inputs: Dict[str, Any], embed: torch.Tensor = None, strength: float = 1.0, **kwargs):
         keep_model_loaded = kwargs.get("keep_model_loaded", True)
+
         offload_mode = kwargs.get("offload_mode", "auto")
-        model_inputs = self.preprocess(inputs, cfg_scale=kwargs.get("cfg_scale", 1.5))
+        model_inputs = self.preprocess(
+            inputs, 
+            cfg_scale=kwargs.get("cfg_scale", 1.5),
+            embed=embed,
+            strength=strength             
+        )
         frames = self._forward(model_inputs,
                                max_audio_length_ms=kwargs.get("max_audio_length_ms", 120000),
                                temperature=kwargs.get("temperature", 1.0),
                                topk=kwargs.get("topk", 50),
-                               cfg_scale=kwargs.get("cfg_scale", 1.5))
+                               cfg_scale=kwargs.get("cfg_scale", 1.5),
+                               initial_tokens=kwargs.get("initial_tokens", None))
         self.postprocess(frames, kwargs.get("save_path", "out.wav"), keep_model_loaded, offload_mode)
+
+        return frames
 
     @classmethod
     def from_pretrained(cls, pretrained_path: str, device: torch.device, torch_dtype: torch.dtype, version: str, codec_version: str = "oss", bnb_config=None, lazy_load=True):
